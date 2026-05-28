@@ -7,6 +7,7 @@ on:
       - main
       - dev
       - fix/mcp-tool-dispatch-pr24106
+      - fix/mcp-comprehensive-v2
     tags:
       - v*
 
