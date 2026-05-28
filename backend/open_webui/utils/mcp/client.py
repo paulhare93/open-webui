@@ -1,17 +1,12 @@
-import asyncio
 import logging
-from typing import Optional
 from contextlib import AsyncExitStack
 
 log = logging.getLogger(__name__)
 
 import anyio
-
-from mcp import ClientSession
-from mcp.client.auth import OAuthClientProvider, TokenStorage
-from mcp.client.streamable_http import streamablehttp_client
-from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 from open_webui.env import AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL, AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER
 
 
@@ -50,10 +45,10 @@ def create_insecure_httpx_client(headers=None, timeout=None, auth=None):
 
 class MCPClient:
     def __init__(self):
-        self.session: Optional[ClientSession] = None
+        self.session: ClientSession | None = None
         self.exit_stack = None
 
-    async def connect(self, url: str, headers: Optional[dict] = None):
+    async def connect(self, url: str, headers: dict | None = None):
         async with AsyncExitStack() as exit_stack:
             try:
                 self._streams_context = streamablehttp_client(
@@ -74,10 +69,10 @@ class MCPClient:
                     await self.session.initialize()
                 self.exit_stack = exit_stack.pop_all()
             except Exception as e:
-                await asyncio.shield(self.disconnect())
+                await self.disconnect()
                 raise e
 
-    async def list_tool_specs(self) -> Optional[dict]:
+    async def list_tool_specs(self) -> dict | None:
         if not self.session:
             raise RuntimeError('MCP client is not connected.')
 
@@ -98,7 +93,7 @@ class MCPClient:
 
         return tool_specs
 
-    async def call_tool(self, function_name: str, function_args: dict) -> Optional[dict]:
+    async def call_tool(self, function_name: str, function_args: dict) -> dict | None:
         if not self.session:
             raise RuntimeError('MCP client is not connected.')
 
@@ -114,7 +109,7 @@ class MCPClient:
         else:
             return result_content
 
-    async def list_resources(self, cursor: Optional[str] = None) -> Optional[dict]:
+    async def list_resources(self, cursor: str | None = None) -> dict | None:
         if not self.session:
             raise RuntimeError('MCP client is not connected.')
 
@@ -127,7 +122,7 @@ class MCPClient:
 
         return resources
 
-    async def read_resource(self, uri: str) -> Optional[dict]:
+    async def read_resource(self, uri: str) -> dict | None:
         if not self.session:
             raise RuntimeError('MCP client is not connected.')
 
@@ -164,11 +159,18 @@ class MCPClient:
             # We simply call aclose() directly. If the task is cancelled, the
             # sockets will eventually be cleaned up by garbage collection.
             await exit_stack.aclose()
-        except TimeoutError:
-            log.warning('MCPClient.disconnect() timed out after 5 s')
-        except RuntimeError as exc:
-            log.debug('MCPClient.disconnect() suppressed RuntimeError: %s', exc)
-        except Exception as exc:
+        except BaseException as exc:
+            # The MCP SDK's streamable_http transport uses anyio task
+            # groups and async generators internally. When we close a
+            # session that was interrupted mid-flight these can raise
+            # various errors (e.g. "aclose(): asynchronous generator is
+            # already running", or asyncio.CancelledError from internal
+            # cancel scopes, or RuntimeError about cancel scope ownership).
+            # Swallowing the error here is safe because the connection is
+            # being torn down anyway.
+            # Cherry-pick PR #24104 (paulhare93 fork 2026-05-28) — anyio
+            # cancel-scope ownership violations bypass `except Exception`
+            # as BaseExceptionGroup and surface as 500 on /verify endpoint.
             log.debug('MCPClient.disconnect() error: %s', exc)
 
     async def __aenter__(self):
