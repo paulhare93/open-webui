@@ -1,147 +1,120 @@
-import copy
-import time
-import logging
-import sys
-import os
-import base64
-import textwrap
-
-import asyncio
-from aiocache import cached
-from typing import Any, Optional
-import random
-import json
-import html
-import inspect
-import re
 import ast
-
+import asyncio
+import copy
+import html
+import json
+import logging
+import random
+import re
+import sys
+import textwrap
+import time
 from uuid import uuid4
-from concurrent.futures import ThreadPoolExecutor
 
-
-from fastapi import Request, HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
-from starlette.responses import Response, StreamingResponse, JSONResponse
-
-
-from open_webui.utils.misc import is_string_allowed
-from open_webui.models.oauth_sessions import OAuthSessions
+from open_webui.config import (
+    CODE_INTERPRETER_BLOCKED_MODULES,
+    CODE_INTERPRETER_PYODIDE_PROMPT,
+    DEFAULT_CODE_INTERPRETER_PROMPT,
+    DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE,
+    DEFAULT_VOICE_MODE_PROMPT_TEMPLATE,
+)
+from open_webui.constants import TASKS
+from open_webui.env import (
+    CHAT_RESPONSE_MAX_TOOL_CALL_RETRIES,
+    CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE,
+    ENABLE_CHAT_RESPONSE_BASE64_IMAGE_URL_CONVERSION,
+    ENABLE_FORWARD_USER_INFO_HEADERS,
+    ENABLE_QUERIES_CACHE,
+    ENABLE_REALTIME_CHAT_SAVE,
+    ENABLE_RESPONSES_API_STATEFUL,
+    FORWARD_SESSION_INFO_HEADER_CHAT_ID,
+    FORWARD_SESSION_INFO_HEADER_MESSAGE_ID,
+    GLOBAL_LOG_LEVEL,
+    RAG_SYSTEM_CONTEXT,
+)
 from open_webui.models.chats import Chats
 from open_webui.models.folders import Folders
-from open_webui.models.users import Users
-from open_webui.socket.main import (
-    get_event_call,
-    get_event_emitter,
-)
-from open_webui.routers.tasks import (
-    generate_queries,
-    generate_title,
-    generate_follow_ups,
-    generate_image_prompt,
-    generate_chat_tags,
-)
-from open_webui.routers.retrieval import (
-    process_web_search,
-    SearchForm,
-)
-from open_webui.utils.tools import get_builtin_tools
+from open_webui.models.functions import Functions
+from open_webui.models.users import UserModel, Users
+from open_webui.retrieval.utils import get_sources_from_items
 from open_webui.routers.images import (
-    image_generations,
     CreateImageForm,
-    image_edits,
     EditImageForm,
+    image_edits,
+    image_generations,
 )
+from open_webui.routers.memories import QueryMemoryForm, query_memory
 from open_webui.routers.pipelines import (
     process_pipeline_inlet_filter,
     process_pipeline_outlet_filter,
 )
-from open_webui.routers.memories import query_memory, QueryMemoryForm
-
-from open_webui.utils.webhook import post_webhook
+from open_webui.routers.retrieval import (
+    SearchForm,
+    process_web_search,
+)
+from open_webui.routers.tasks import (
+    generate_chat_tags,
+    generate_follow_ups,
+    generate_image_prompt,
+    generate_queries,
+    generate_title,
+)
+from open_webui.socket.main import (
+    get_event_call,
+    get_event_emitter,
+)
+from open_webui.utils.access_control import has_connection_access
+from open_webui.utils.access_control.files import get_accessible_folder_files
+from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.files import (
     convert_markdown_base64_images,
     get_file_url_from_base64,
     get_image_base64_from_url,
     get_image_url_from_base64,
 )
-
-
-from open_webui.models.users import UserModel
-from open_webui.models.functions import Functions
-from open_webui.models.models import Models
-
-from open_webui.retrieval.utils import get_sources_from_items
-
-
+from open_webui.utils.filter import (
+    get_sorted_filter_ids,
+    process_filter_functions,
+)
+from open_webui.utils.headers import include_user_info_headers
+from open_webui.utils.mcp.client import MCPClient
+from open_webui.utils.misc import (
+    add_or_update_system_message,
+    add_or_update_user_message,
+    convert_logit_bias_input_to_json,
+    convert_output_to_messages,
+    deep_update,
+    get_content_from_message,
+    get_last_assistant_message,
+    get_last_user_message,
+    get_last_user_message_item,
+    get_message_list,
+    get_system_message,
+    is_string_allowed,
+    merge_system_messages,
+    replace_system_message_content,
+    set_last_user_message_content,
+    strip_empty_content_blocks,
+)
+from open_webui.utils.payload import apply_system_prompt_to_body
+from open_webui.utils.response import normalize_usage
 from open_webui.utils.sanitize import sanitize_code
-from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.task import (
     get_task_model_id,
     rag_template,
     tools_function_calling_generation_template,
 )
-from open_webui.utils.misc import (
-    deep_update,
-    extract_urls,
-    get_message_list,
-    add_or_update_system_message,
-    add_or_update_user_message,
-    set_last_user_message_content,
-    get_last_user_message,
-    get_last_user_message_item,
-    get_last_assistant_message,
-    get_system_message,
-    merge_system_messages,
-    replace_system_message_content,
-    prepend_to_first_user_message_content,
-    convert_logit_bias_input_to_json,
-    get_content_from_message,
-    convert_output_to_messages,
-    strip_empty_content_blocks,
-)
 from open_webui.utils.tools import (
+    get_builtin_tools,
+    get_terminal_tools,
     get_tools,
     get_updated_tool_function,
-    get_terminal_tools,
 )
-from open_webui.utils.access_control import has_connection_access
-from open_webui.utils.access_control.files import get_accessible_folder_files
-from open_webui.utils.plugin import load_function_module_by_id
-from open_webui.utils.filter import (
-    get_sorted_filter_ids,
-    process_filter_functions,
-)
-from open_webui.utils.code_interpreter import execute_code_jupyter
-from open_webui.utils.payload import apply_system_prompt_to_body
-from open_webui.utils.response import normalize_usage
-from open_webui.utils.mcp.client import MCPClient
-
-
-from open_webui.config import (
-    CACHE_DIR,
-    DEFAULT_VOICE_MODE_PROMPT_TEMPLATE,
-    DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE,
-    DEFAULT_CODE_INTERPRETER_PROMPT,
-    CODE_INTERPRETER_PYODIDE_PROMPT,
-    CODE_INTERPRETER_BLOCKED_MODULES,
-)
-from open_webui.env import (
-    GLOBAL_LOG_LEVEL,
-    ENABLE_CHAT_RESPONSE_BASE64_IMAGE_URL_CONVERSION,
-    CHAT_RESPONSE_STREAM_DELTA_CHUNK_SIZE,
-    CHAT_RESPONSE_MAX_TOOL_CALL_RETRIES,
-    BYPASS_MODEL_ACCESS_CONTROL,
-    ENABLE_REALTIME_CHAT_SAVE,
-    ENABLE_QUERIES_CACHE,
-    RAG_SYSTEM_CONTEXT,
-    ENABLE_FORWARD_USER_INFO_HEADERS,
-    FORWARD_SESSION_INFO_HEADER_CHAT_ID,
-    FORWARD_SESSION_INFO_HEADER_MESSAGE_ID,
-    ENABLE_RESPONSES_API_STATEFUL,
-)
-from open_webui.utils.headers import include_user_info_headers
-from open_webui.constants import TASKS
+from open_webui.utils.webhook import post_webhook
+from starlette.responses import JSONResponse, StreamingResponse
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
@@ -1262,7 +1235,7 @@ async def terminal_event_handler(
 async def chat_completion_tools_handler(
     request: Request, body: dict, extra_params: dict, user: UserModel, models, tools
 ) -> tuple[dict, dict]:
-    async def get_content_from_response(response) -> Optional[str]:
+    async def get_content_from_response(response) -> str | None:
         content = None
         if hasattr(response, 'body_iterator'):
             async for chunk in response.body_iterator:
@@ -1548,7 +1521,7 @@ async def chat_web_search_handler(request: Request, form_data: dict, extra_param
             response = response[bracket_start:bracket_end]
             queries = json.loads(response)
             queries = queries.get('queries', [])
-        except Exception as e:
+        except Exception:
             queries = [response]
 
         if ENABLE_QUERIES_CACHE:
@@ -1845,7 +1818,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                 {
                     'type': 'status',
                     'data': {
-                        'description': f'An error occurred while generating an image',
+                        'description': 'An error occurred while generating an image',
                         'done': True,
                     },
                 }
@@ -1879,7 +1852,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                     response = response[bracket_start:bracket_end]
                     response = json.loads(response)
                     prompt = response.get('prompt', [])
-                except Exception as e:
+                except Exception:
                     prompt = user_message
 
             except Exception as e:
@@ -1934,7 +1907,7 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                 {
                     'type': 'status',
                     'data': {
-                        'description': f'An error occurred while generating an image',
+                        'description': 'An error occurred while generating an image',
                         'done': True,
                     },
                 }
@@ -1982,7 +1955,7 @@ async def chat_completion_files_handler(
 
                     queries_response = queries_response[bracket_start:bracket_end]
                     queries_response = json.loads(queries_response)
-                except Exception as e:
+                except Exception:
                     queries_response = {'queries': [queries_response]}
 
                 queries = queries_response.get('queries', [])
@@ -2150,7 +2123,7 @@ async def convert_url_images_to_base64(form_data):
     return form_data
 
 
-async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[dict]]:
+async def load_messages_from_db(chat_id: str, message_id: str) -> list[dict] | None:
     """
     Load the message chain from DB up to message_id,
     keeping only LLM-relevant fields (role, content, output).
@@ -3153,7 +3126,7 @@ async def background_tasks_handler(ctx):
                                 },
                             )
 
-                    except Exception as e:
+                    except Exception:
                         pass
 
             if not metadata.get('chat_id', '').startswith('local:') and not metadata.get('chat_id', '').startswith(
@@ -3194,7 +3167,7 @@ async def background_tasks_handler(ctx):
 
                             try:
                                 title = json.loads(title_string).get('title', user_message)
-                            except Exception as e:
+                            except Exception:
                                 title = ''
 
                             if not title:
@@ -3254,7 +3227,7 @@ async def background_tasks_handler(ctx):
                                     'data': tags,
                                 }
                             )
-                        except Exception as e:
+                        except Exception:
                             pass
 
 
@@ -3399,6 +3372,148 @@ async def outlet_filter_handler(ctx):
         log.debug(f'Error running outlet filters: {e}')
 
 
+async def _execute_tool_calls_non_streaming(request, form_data, ctx, response_data):
+    """Execute tool calls from a non-streaming LLM response and return the final response.
+
+    When a model returns finish_reason=tool_calls in a non-streaming response,
+    OWU needs to:
+      1. Execute each requested tool (MCP or builtin)
+      2. Append the assistant message and tool results to the message history
+      3. Issue a second LLM call and return its response
+
+    Cherry-pick PR #24106 (closed upstream without merge 2026-05-08) — applied
+    manually on v0.9.5 base by paulhare93 fork 2026-05-28 to fix MCP tool dispatch
+    bug where Open WebUI parsed tool_calls but never executed them.
+    """
+    user = ctx['user']
+    metadata = ctx['metadata']
+
+    tools = metadata.get('tools', {})
+    if not tools:
+        return None
+
+    choices = response_data.get('choices', [])
+    if not choices:
+        return None
+
+    message = choices[0].get('message', {})
+    tool_calls_raw = message.get('tool_calls', [])
+    if not tool_calls_raw:
+        return None
+
+    results = []
+    for tool_call in tool_calls_raw:
+        tool_call_id = tool_call.get('id', '')
+        tool_function_name = tool_call.get('function', {}).get('name', '')
+        tool_args = tool_call.get('function', {}).get('arguments', '{}')
+
+        # Normalize tool name: Ollama may prepend the MCP server id as a
+        # namespace (e.g. "oracle:oracle_vault_ask") but tools_dict keys use
+        # the underscore-prefixed form ("oracle_vault_ask").
+        if tool_function_name not in tools and ':' in tool_function_name:
+            normalized_name = tool_function_name.split(':', 1)[1]
+            if normalized_name in tools:
+                log.info(f'[MCP] Normalizing tool name "{tool_function_name}" -> "{normalized_name}"')
+                tool_function_name = normalized_name
+                tool_call.setdefault('function', {})['name'] = tool_function_name
+
+        # Parse arguments
+        tool_function_params = {}
+        if tool_args and tool_args.strip():
+            try:
+                tool_function_params = ast.literal_eval(tool_args)
+            except Exception:
+                try:
+                    tool_function_params = json.loads(tool_args)
+                except Exception:
+                    log.error(f'[MCP] Could not parse tool args for {tool_function_name}: {tool_args}')
+                    results.append({'tool_call_id': tool_call_id, 'content': 'Error: could not parse arguments'})
+                    continue
+
+        # Sanitize args to only allowed params
+        tool_result = None
+        if tool_function_name in tools:
+            tool = tools[tool_function_name]
+            spec = tool.get('spec', {})
+            allowed_params = spec.get('parameters', {}).get('properties', {}).keys()
+            tool_function_params = {k: v for k, v in tool_function_params.items() if k in allowed_params}
+
+            try:
+                log.info(f'[MCP] Executing tool "{tool_function_name}" params={tool_function_params}')
+                if tool.get('direct', False):
+                    event_caller = ctx.get('event_caller')
+                    if event_caller:
+                        tool_result = await event_caller(
+                            {
+                                'type': 'execute:tool',
+                                'data': {
+                                    'id': str(uuid4()),
+                                    'name': tool_function_name,
+                                    'params': tool_function_params,
+                                    'server': tool.get('server', {}),
+                                    'session_id': metadata.get('session_id', None),
+                                },
+                            }
+                        )
+                else:
+                    tool_function = await get_updated_tool_function(
+                        function=tool['callable'],
+                        extra_params={
+                            '__messages__': form_data.get('messages', []),
+                            '__files__': metadata.get('files', []),
+                        },
+                    )
+                    tool_result = await tool_function(**tool_function_params)
+                log.info(f'[MCP] Tool "{tool_function_name}" result: {str(tool_result)[:200]}')
+            except Exception as e:
+                log.error(f'[MCP] Tool execution error for {tool_function_name}: {e}')
+                tool_result = str(e)
+        else:
+            log.warning(f'[MCP] Tool "{tool_function_name}" not found in tools_dict (keys: {list(tools.keys())[:5]}...)')
+            tool_result = f'Error: tool "{tool_function_name}" not found'
+
+        results.append({'tool_call_id': tool_call_id, 'content': str(tool_result) if tool_result else ''})
+
+    if not results:
+        return None
+
+    # Build updated messages: original + assistant msg with tool_calls + tool results
+    updated_messages = list(form_data.get('messages', []))
+    updated_messages.append({
+        'role': 'assistant',
+        'content': message.get('content') or '',
+        'tool_calls': tool_calls_raw,
+    })
+    for result in results:
+        updated_messages.append({
+            'role': 'tool',
+            'tool_call_id': result['tool_call_id'],
+            'content': result['content'],
+        })
+
+    # Second LLM call with tool results in context
+    new_form_data = {
+        **form_data,
+        'messages': updated_messages,
+        'stream': False,
+    }
+    # Remove tools list so the LLM just answers (avoids infinite loop)
+    new_form_data.pop('tools', None)
+
+    log.info('[MCP] Making second LLM call after tool execution')
+    try:
+        second_response = await generate_chat_completion(
+            request,
+            new_form_data,
+            user,
+            bypass_system_prompt=True,
+        )
+        return second_response
+    except Exception as e:
+        log.error(f'[MCP] Error in second LLM call: {e}')
+        return None
+
+
 async def non_streaming_chat_response_handler(response, ctx):
     request = ctx['request']
 
@@ -3408,9 +3523,28 @@ async def non_streaming_chat_response_handler(response, ctx):
 
     event_emitter = ctx['event_emitter']
 
+    form_data = ctx.get('form_data', {})
+
     response, response_data = get_response_data(response)
     if response_data is None:
         return response
+
+    # Handle tool_calls from native function calling in non-streaming responses.
+    # The streaming_chat_response_handler's tool-execution loop only runs when
+    # the response IS a StreamingResponse.  For non-streaming JSON responses
+    # (finish_reason="tool_calls"), we must execute tools here and make a second
+    # LLM call with the results before returning to the caller.
+    # Cherry-pick PR #24106 (paulhare93 fork 2026-05-28).
+    if metadata.get('params', {}).get('function_calling') == 'native':
+        choices = response_data.get('choices', [])
+        if choices and choices[0].get('message', {}).get('tool_calls'):
+            log.info('[MCP] non-streaming tool_calls detected — executing and re-calling LLM')
+            second_response = await _execute_tool_calls_non_streaming(
+                request, form_data, ctx, response_data
+            )
+            if second_response is not None:
+                # Recurse once so the second response goes through normal content handling
+                return await non_streaming_chat_response_handler(second_response, ctx)
 
     if event_emitter:
         try:
@@ -3815,7 +3949,7 @@ async def streaming_chat_response_handler(response, ctx):
             try:
                 if form_data['messages'][-1]['role'] == 'assistant':
                     last_assistant_message = get_last_assistant_message(form_data['messages'])
-            except Exception as e:
+            except Exception:
                 pass
 
             content = (
