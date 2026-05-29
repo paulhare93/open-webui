@@ -2615,6 +2615,17 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         # Client side tools
         direct_tool_servers = metadata.get('tool_servers', None)
 
+        # Auto-resolve per-model toolIds when not explicit in request — mirrors model_skill_ids
+        # pattern earlier in this function. Tools attached via admin (Models > Edit > Tools picker)
+        # live at model.info.meta.toolIds; without this fallback, per-model attachments never
+        # reach the tool resolution loop and chat completion proceeds tool-less even though tools
+        # are configured for the model.
+        if not tool_ids:
+            model_tool_ids = model.get('info', {}).get('meta', {}).get('toolIds', []) or []
+            if model_tool_ids:
+                tool_ids = list(model_tool_ids)
+                metadata['tool_ids'] = tool_ids
+
         log.debug(f'{tool_ids=}')
         log.debug(f'{direct_tool_servers=}')
 
