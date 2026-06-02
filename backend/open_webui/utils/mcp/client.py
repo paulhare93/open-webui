@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from contextlib import AsyncExitStack
 from typing import Optional
@@ -77,7 +76,11 @@ class MCPClient:
                     await self.session.initialize()
                 self.exit_stack = exit_stack.pop_all()
             except Exception as e:
-                await asyncio.shield(self.disconnect())
+                # PR #24104: call disconnect() directly. asyncio.shield() spawns a new
+                # asyncio Task, violating the anyio cancel-scope task-ownership rule
+                # ("Attempted to exit a cancel scope that isn't the current task's current
+                # cancel scope") for the streamable_http transport.
+                await self.disconnect()
                 raise e
 
     async def list_tool_specs(self) -> Optional[dict]:
@@ -167,12 +170,13 @@ class MCPClient:
             # We simply call aclose() directly. If the task is cancelled, the
             # sockets will eventually be cleaned up by garbage collection.
             await exit_stack.aclose()
-        except TimeoutError:
-            log.warning('MCPClient.disconnect() timed out after 5 s')
-        except RuntimeError as exc:
-            log.debug('MCPClient.disconnect() suppressed RuntimeError: %s', exc)
-        except Exception as exc:
-            log.debug('MCPClient.disconnect() error: %s', exc)
+        except BaseException as exc:
+            # PR #24104: anyio cancel-scope ownership violations raise BaseException
+            # (not Exception) — e.g. BaseExceptionGroup / CancelledError — which bypassed the
+            # previous TimeoutError/RuntimeError/Exception handlers and surfaced as an
+            # unhandled BaseExceptionGroup that Starlette converts to HTTP 500 on the /verify
+            # endpoint. Catch BaseException so disconnect() stays best-effort and idempotent.
+            log.debug('MCPClient.disconnect() suppressed %s: %s', type(exc).__name__, exc)
 
     async def __aenter__(self):
         await self.exit_stack.__aenter__()
