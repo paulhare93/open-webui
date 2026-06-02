@@ -6,7 +6,7 @@ on:
     branches:
       - main
       - dev
-      - angrale-patches
+      - 'angrale-patches*'
     tags:
       - v*
 
