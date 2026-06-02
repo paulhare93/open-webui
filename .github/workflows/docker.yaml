@@ -18,7 +18,29 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.set.outputs.platforms }}
+      variants: ${{ steps.set.outputs.variants }}
+    steps:
+      - name: Determine build matrix
+        id: set
+        shell: bash
+        run: |
+          # angrale-patches fork only deploys the main image on linux/amd64, so build
+          # just that one job here (we pin its push-by-digest digest in the VPS compose).
+          # Upstream refs (main/dev/tags) keep the full multi-arch, multi-variant matrix.
+          if [[ "${{ github.ref_name }}" == angrale-patches* ]]; then
+            echo 'platforms=[{"arch":"linux/amd64","runner":"ubuntu-latest"}]' >> "$GITHUB_OUTPUT"
+            echo 'variants=[{"name":"main","suffix":"","build_args":"","free_disk":false}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'platforms=[{"arch":"linux/amd64","runner":"ubuntu-latest"},{"arch":"linux/arm64","runner":"ubuntu-24.04-arm"}]' >> "$GITHUB_OUTPUT"
+            echo 'variants=[{"name":"main","suffix":"","build_args":"","free_disk":false},{"name":"cuda","suffix":"-cuda","build_args":"USE_CUDA=true","free_disk":true},{"name":"cuda126","suffix":"-cuda126","build_args":"USE_CUDA=true\nUSE_CUDA_VER=cu126","free_disk":true},{"name":"ollama","suffix":"-ollama","build_args":"USE_OLLAMA=true","free_disk":false},{"name":"slim","suffix":"-slim","build_args":"USE_SLIM=true","free_disk":false}]' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: setup
     runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
@@ -26,34 +48,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - arch: linux/amd64
-            runner: ubuntu-latest
-          - arch: linux/arm64
-            runner: ubuntu-24.04-arm
-        variant:
-          - name: main
-            suffix: ""
-            build_args: ""
-            free_disk: false
-          - name: cuda
-            suffix: "-cuda"
-            build_args: "USE_CUDA=true"
-            free_disk: true
-          - name: cuda126
-            suffix: "-cuda126"
-            build_args: |
-              USE_CUDA=true
-              USE_CUDA_VER=cu126
-            free_disk: true
-          - name: ollama
-            suffix: "-ollama"
-            build_args: "USE_OLLAMA=true"
-            free_disk: false
-          - name: slim
-            suffix: "-slim"
-            build_args: "USE_SLIM=true"
-            free_disk: false
+        platform: ${{ fromJSON(needs.setup.outputs.platforms) }}
+        variant: ${{ fromJSON(needs.setup.outputs.variants) }}
 
     steps:
       - name: Prepare environment
