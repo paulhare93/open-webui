@@ -64,7 +64,7 @@ Zalecane: **reset + reapply** zamiast `git rebase` odtwarzającego commity (czy�
 2. Backup: `git branch angrale-patches-pre-<ver> angrale-patches`.
 3. Nowy branch z tagu: `git checkout -b angrale-patches-<ver> v<ver>`.
 4. Dla każdego z 3 patchy: sprawdź warunek sunset. Jeśli upstream naprawił — przenieś do „Sunset log" i NIE re-aplikuj.
-5. Re-apply pozostałe patche jako świeże minimalne commity (kotwice w pliku, weryfikacja deps w nowym drzewie). Kolejność rosnącego ryzyka: toolIds → #24104 → #24106.
+5. Re-apply pozostałe patche jako świeże minimalne commity (kotwice w pliku, weryfikacja deps w nowym drzewie). Kolejność rosnącego ryzyka: toolIds → #24104 → #24106. Przenieś też fork-local commity dokumentacyjne: `ANGRALE_PATCHES.md` i `CLAUDE.md` (nie są patchami, ale żyją tylko na tym branchu; `CLAUDE.md` wymaga `git add -f`, bo upstreamowy `.gitignore` go ignoruje).
 6. `py_compile` zmienionych plików; sprawdź okablowanie (def/call counts).
 7. CI: upewnij się że workflow budujący GHCR (`docker.yaml`) triggeruje na `angrale-patches`.
 8. Build → E2E verify: MCP tool dispatch (tool faktycznie się wykonuje, nie tylko parsuje) + web search scrape (Wikipedia query → Sources cited).
